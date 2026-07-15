@@ -9,6 +9,15 @@
     "api_key_required": true
   },
   {
+    "name": "requesty",
+    "label": "Requesty",
+    "api_key_env": "REQUESTY_API_KEY",
+    "base_url_env": "REQUESTY_BASE_URL",
+    "default_model": "openai/gpt-4o-mini",
+    "default_base_url": "https://router.requesty.ai/v1",
+    "api_key_required": true
+  },
+  {
     "name": "openai",
     "label": "OpenAI",
     "api_key_env": "OPENAI_API_KEY",
@@ -35,6 +44,15 @@
     "base_url_env": "DEEPSEEK_BASE_URL",
     "default_model": "deepseek-v4-pro",
     "default_base_url": "https://api.deepseek.com/v1",
+    "api_key_required": true
+  },
+  {
+    "name": "nvidia",
+    "label": "NVIDIA NIM",
+    "api_key_env": "NVIDIA_API_KEY",
+    "base_url_env": "NVIDIA_BASE_URL",
+    "default_model": "nvidia/nemotron-3-ultra-550b-a55b",
+    "default_base_url": "https://integrate.api.nvidia.com/v1",
     "api_key_required": true
   },
   {

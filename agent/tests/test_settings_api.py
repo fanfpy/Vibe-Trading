@@ -32,6 +32,7 @@ def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
         encoding="utf-8",
     )
     monkeypatch.setattr(api_server, "ENV_PATH", env_path)
+    monkeypatch.setattr(api_server, "LEGACY_ENV_PATH", tmp_path / "legacy" / ".env", raising=False)
     monkeypatch.setattr(api_server, "ENV_EXAMPLE_PATH", env_example)
     monkeypatch.setattr(api_server, "_baostock_supported", lambda: False)
     monkeypatch.setattr(api_server, "_baostock_installed", lambda: False)
@@ -112,6 +113,103 @@ def test_update_llm_settings_persists_project_env(
     assert "OPENROUTER_API_KEY=or-secret-value" in env_text
     assert "LANGCHAIN_REASONING_EFFORT=max" in env_text
     assert "sk-or-v1-your-key-here" not in env_text
+
+
+def test_update_deepseek_settings_uses_exact_reported_payload(
+    client: TestClient, tmp_path: Path,
+) -> None:
+    response = client.put(
+        "/settings/llm",
+        json={
+            "provider": "deepseek",
+            "model_name": "deepseek-v4-pro",
+            "base_url": "https://api.deepseek.com/v1",
+            "api_key": "sk-deepseek-test",
+            "temperature": 0.0,
+            "timeout_seconds": 120,
+            "max_retries": 2,
+            "reasoning_effort": "",
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json()["provider"] == "deepseek"
+    env_text = (tmp_path / ".env").read_text(encoding="utf-8")
+    assert "DEEPSEEK_API_KEY=sk-deepseek-test" in env_text
+    assert "DEEPSEEK_BASE_URL=https://api.deepseek.com/v1" in env_text
+
+
+def test_settings_write_migrates_legacy_env_to_canonical_path(
+    client: TestClient, tmp_path: Path,
+) -> None:
+    legacy_path = tmp_path / "legacy" / ".env"
+    legacy_path.parent.mkdir()
+    legacy_path.write_text(
+        "LANGCHAIN_PROVIDER=openrouter\nTUSHARE_TOKEN=legacy-token\n",
+        encoding="utf-8",
+    )
+
+    response = client.put(
+        "/settings/llm",
+        json={
+            "provider": "deepseek",
+            "model_name": "deepseek-v4-pro",
+            "base_url": "https://api.deepseek.com/v1",
+            "api_key": "sk-deepseek-test",
+        },
+    )
+
+    assert response.status_code == 200
+    canonical_text = (tmp_path / ".env").read_text(encoding="utf-8")
+    assert "LANGCHAIN_PROVIDER=deepseek" in canonical_text
+    assert "TUSHARE_TOKEN=legacy-token" in canonical_text
+    assert legacy_path.read_text(encoding="utf-8").startswith("LANGCHAIN_PROVIDER=openrouter")
+
+
+def test_settings_write_permission_error_is_actionable(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        api_server,
+        "_write_env_values",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(PermissionError("denied")),
+    )
+
+    response = client.put(
+        "/settings/llm",
+        json={
+            "provider": "deepseek",
+            "model_name": "deepseek-v4-pro",
+            "base_url": "https://api.deepseek.com/v1",
+            "api_key": "sk-deepseek-test",
+        },
+    )
+
+    assert response.status_code == 503
+    assert response.json()["detail"] == (
+        "Unable to save settings; check ownership and permissions for "
+        "~/.vibe-trading/.env"
+    )
+
+
+def test_update_nvidia_settings_persists_provider_namespace(
+    client: TestClient, tmp_path: Path,
+) -> None:
+    response = client.put(
+        "/settings/llm",
+        json={
+            "provider": "nvidia",
+            "model_name": "nvidia/nemotron-3-ultra-550b-a55b",
+            "base_url": "https://integrate.api.nvidia.com/v1",
+            "api_key": "nvapi-test",
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json()["provider"] == "nvidia"
+    env_text = (tmp_path / ".env").read_text(encoding="utf-8")
+    assert "NVIDIA_API_KEY=nvapi-test" in env_text
+    assert "NVIDIA_BASE_URL=https://integrate.api.nvidia.com/v1" in env_text
 
 
 def test_get_data_source_settings_treats_placeholder_as_unconfigured(
@@ -265,3 +363,52 @@ def test_settings_writes_reject_remote_dev_mode_clients(
 
     assert response.status_code == 403
     assert not env_path.exists()
+
+
+def test_update_settings_writes_env_file_with_0600_mode(
+    client: TestClient, tmp_path: Path,
+) -> None:
+    """A Web-UI settings write must leave agent/.env owner-read/write only."""
+    response = client.put(
+        "/settings/data-sources",
+        json={"tushare_token": "ts-secret-token"},
+    )
+
+    assert response.status_code == 200
+    mode = (tmp_path / ".env").stat().st_mode & 0o777
+    assert mode == 0o600
+
+
+def test_atomic_write_secret_is_crash_safe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A crash during the replace must not corrupt or truncate the secret file,
+    nor leave a stray temp file holding the secret behind."""
+    from src.api import helpers
+
+    target = tmp_path / ".env"
+    target.write_text("OLD=1\n", encoding="utf-8")
+
+    def _boom(*_args: object, **_kwargs: object) -> None:
+        raise OSError("simulated crash before commit")
+
+    monkeypatch.setattr(helpers.os, "replace", _boom)
+
+    with pytest.raises(OSError):
+        helpers._atomic_write_secret(target, "NEW=2\n")
+
+    # Original content is intact — the swap never happened.
+    assert target.read_text(encoding="utf-8") == "OLD=1\n"
+    # No half-written temp secret left in the directory.
+    assert list(tmp_path.glob(".env.*")) == []
+
+
+def test_atomic_write_secret_creates_0600_file(tmp_path: Path) -> None:
+    """Fresh secret files are created owner-only via the atomic path."""
+    from src.api import helpers
+
+    target = tmp_path / ".env"
+    helpers._atomic_write_secret(target, "KEY=value\n")
+
+    assert target.read_text(encoding="utf-8") == "KEY=value\n"
+    assert (target.stat().st_mode & 0o777) == 0o600
